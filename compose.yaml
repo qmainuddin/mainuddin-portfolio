@@ -1,0 +1,19 @@
+services:
+  portfolio:
+    image: mainuddin-portfolio:${IMAGE_TAG:-local}
+    build:
+      context: .
+    restart: unless-stopped
+    networks:
+      - stack
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+networks:
+  stack:
+    external: true
+    name: stack

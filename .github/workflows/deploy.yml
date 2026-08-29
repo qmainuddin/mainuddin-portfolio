@@ -1,0 +1,93 @@
+name: CI and deploy
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portfolio-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm audit --omit=dev
+      - run: npm test
+      - run: npm run lint
+      - run: npm run build
+      - name: Build container
+        run: docker build --tag mainuddin-portfolio:${{ github.sha }} .
+      - name: Smoke test container
+        run: |
+          set -euo pipefail
+          name="portfolio-smoke-${GITHUB_RUN_ID}"
+          docker run --detach --rm --name "$name" --publish 127.0.0.1::8080 "mainuddin-portfolio:${GITHUB_SHA}"
+          trap 'docker stop "$name" >/dev/null 2>&1 || true' EXIT
+          port="$(docker port "$name" 8080/tcp | sed 's/.*://')"
+          for attempt in $(seq 1 20); do
+            if curl --fail --silent "http://127.0.0.1:${port}/healthz" >/dev/null; then exit 0; fi
+            sleep 1
+          done
+          docker logs "$name"
+          exit 1
+      - name: Package deployment image
+        if: github.event_name != 'pull_request' && vars.DEPLOY_ENABLED == 'true'
+        run: docker save "mainuddin-portfolio:${GITHUB_SHA}" | gzip > portfolio-image.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request' && vars.DEPLOY_ENABLED == 'true'
+        with:
+          name: portfolio-${{ github.sha }}
+          path: portfolio-image.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  deploy:
+    if: github.event_name != 'pull_request' && vars.DEPLOY_ENABLED == 'true'
+    needs: verify
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://mainuddintalukdar.cloud
+    concurrency:
+      group: portfolio-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: portfolio-${{ github.sha }}
+      - name: Configure trusted SSH access
+        env:
+          DEPLOY_KEY: ${{ secrets.VPS_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+      - name: Transfer immutable release
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          RELEASE: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ssh_args=(-i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=yes)
+          target="${VPS_USER}@${VPS_HOST}"
+          release_dir="/srv/apps/portfolio/releases/${RELEASE}"
+          ssh "${ssh_args[@]}" "$target" "mkdir -p '$release_dir'"
+          scp "${ssh_args[@]}" portfolio-image.tar.gz compose.yaml caddy/portfolio.caddy scripts/remote-deploy.sh "$target:$release_dir/"
+          ssh "${ssh_args[@]}" "$target" "chmod 700 '$release_dir/remote-deploy.sh' && '$release_dir/remote-deploy.sh' '$RELEASE' 'caddy'"
